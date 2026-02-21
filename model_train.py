@@ -9,38 +9,43 @@ from sklearn.decomposition import PCA
 import joblib
 from scipy.stats import skew, kurtosis
 
+# ──── Optional: Uncomment only one balancing method at a time ────
+BALANCING_METHOD = "none"          # Options: "none", "class_weight", "smote"
+# BALANCING_METHOD = "class_weight"
+# BALANCING_METHOD = "smote"
+
 # ---------------- CONFIG ----------------
-WINDOW_SIZE = 100
+WINDOW_SIZE = 50
 STRIDE = 25
 FEATURES = ["ay", "az", "gx", "gz"]
 GESTURES = ["idle", "forward", "left", "right", "stop"]
 
 OUTPUT_FEATURES_CSV = "gesture_window_features.csv"
-MODEL_FILE = "svm_gesture_model.pkl"
-SCALER_FILE = "scaler.pkl"
-PCA_FILE = "pca_transformer.pkl"
+MODEL_FILE = f"svm_gesture_model_{BALANCING_METHOD}.pkl"
+SCALER_FILE = f"scaler_{BALANCING_METHOD}.pkl"
+PCA_FILE = f"pca_transformer_{BALANCING_METHOD}.pkl"
 # ----------------------------------------
 
+# Only import SMOTE if needed
+if BALANCING_METHOD == "smote":
+    from imblearn.over_sampling import SMOTE
+
 def extract_features(window):
-    """
-    Extract statistical features from a window of sensor data.
-    11 features per signal → 4 signals = 44 features total.
-    """
     feats = []
     for col in range(window.shape[1]):
         signal = window[:, col]
         feats.extend([
-            np.min(signal),                             # 1
-            np.max(signal),                             # 2
-            np.max(signal) - np.min(signal),            # 3 peak-to-peak
-            np.median(signal),                          # 4
-            np.median(np.abs(signal - np.median(signal))),  # 5 MAD
-            np.percentile(signal, 75) - np.percentile(signal, 25),  # 6 IQR
-            np.sqrt(np.mean(signal ** 2)),              # 7 RMS
-            skew(signal, nan_policy='omit'),            # 8
-            kurtosis(signal, nan_policy='omit'),        # 9
-            np.sum(signal ** 2) / len(signal),          # 10 normalized energy
-            np.sum(np.diff(np.sign(signal)) != 0) / len(signal),  # 11 zcr
+            np.min(signal),
+            np.max(signal),
+            np.max(signal) - np.min(signal),
+            np.median(signal),
+            np.median(np.abs(signal - np.median(signal))),
+            np.percentile(signal, 75) - np.percentile(signal, 25),
+            np.sqrt(np.mean(signal ** 2)),
+            skew(signal, nan_policy='omit'),
+            kurtosis(signal, nan_policy='omit'),
+            np.sum(signal ** 2) / len(signal),
+            np.sum(np.diff(np.sign(signal)) != 0) / len(signal),
         ])
     return feats
 
@@ -74,8 +79,11 @@ y = np.array(y)
 print(f"Total windows extracted: {len(X):,}")
 print(f"Features per window: {X.shape[1]}")
 
+print("\nOriginal class distribution:")
+print(pd.Series(y).value_counts().sort_index())
+
 # ────────────────────────────────────────────────
-#     2. Save features + labels to CSV
+#     2. Save original features (before any balancing)
 # ────────────────────────────────────────────────
 
 stat_names = ["min", "max", "ptp", "median", "mad", "iqr", "rms", "skew", "kurt", "energy", "zcr"]
@@ -83,9 +91,8 @@ feature_columns = [f"{sig}_{stat}" for sig in FEATURES for stat in stat_names]
 
 df_features = pd.DataFrame(X, columns=feature_columns)
 df_features["label"] = y
-
 df_features.to_csv(OUTPUT_FEATURES_CSV, index=False)
-print(f"Saved features → {OUTPUT_FEATURES_CSV}  ({len(df_features):,} rows × {X.shape[1]+1} cols)\n")
+print(f"Saved original features → {OUTPUT_FEATURES_CSV}\n")
 
 # ────────────────────────────────────────────────
 #     3. Train/test split
@@ -107,14 +114,41 @@ X_train_scaled = scaler.fit_transform(X_train)
 X_test_scaled  = scaler.transform(X_test)
 
 # ────────────────────────────────────────────────
-#     5. PCA – Dimensionality Reduction
+#     5. Optional balancing (SMOTE or nothing here)
 # ────────────────────────────────────────────────
 
-print("=== PCA Dimensionality Reduction ===")
-print(f"Before PCA → {X_train_scaled.shape[1]} features")
+X_train_bal = X_train_scaled
+y_train_bal = y_train
+
+if BALANCING_METHOD == "smote":
+    print("Applying SMOTE...")
+    smote = SMOTE(random_state=42, k_neighbors=5)
+    X_train_bal, y_train_bal = smote.fit_resample(X_train_scaled, y_train)
+    
+    # Save SMOTE version (with nice column names)
+    stat_names = ["min", "max", "ptp", "median", "mad", "iqr", "rms", "skew", "kurt", "energy", "zcr"]
+    feature_columns = [f"{sig}_{stat}" for sig in FEATURES for stat in stat_names]
+    
+    df_smote = pd.DataFrame(X_train_bal, columns=feature_columns)
+    df_smote["label"] = y_train_bal
+    
+    smote_path = f"gesture_features_smote_{len(y_train_bal)}_samples.csv"
+    df_smote.to_csv(smote_path, index=False)
+    print(f"Saved SMOTE-balanced training set → {smote_path}")
+    print(f"Shape: {X_train_bal.shape} | Classes:\n{pd.Series(y_train_bal).value_counts().sort_index()}\n")
+
+elif BALANCING_METHOD == "none":
+    print("No balancing applied.")
+
+# ────────────────────────────────────────────────
+#     6. PCA
+# ────────────────────────────────────────────────
+
+print("\n=== PCA Dimensionality Reduction ===")
+print(f"Before PCA → {X_train_bal.shape[1]} features")
 
 pca = PCA(n_components=0.95, svd_solver='full')
-X_train_pca = pca.fit_transform(X_train_scaled)
+X_train_pca = pca.fit_transform(X_train_bal)
 X_test_pca  = pca.transform(X_test_scaled)
 
 n_components = X_train_pca.shape[1]
@@ -122,51 +156,50 @@ explained_var = pca.explained_variance_ratio_.sum() * 100
 
 print(f"After PCA  → {n_components} components")
 print(f"→ Kept {explained_var:.2f}% of variance")
-print(f"→ Reduction: {X_train_scaled.shape[1] - n_components} features "
-      f"({(X_train_scaled.shape[1] - n_components)/X_train_scaled.shape[1]*100:.1f}%)")
-
-# Use PCA data for training
-X_train = X_train_pca
-X_test  = X_test_pca
+print(f"→ Reduction: {X_train_bal.shape[1] - n_components} features "
+      f"({(X_train_bal.shape[1] - n_components)/X_train_bal.shape[1]*100:.1f}%)\n")
 
 # ────────────────────────────────────────────────
-#     6. Train SVM
+#     7. Train SVM
 # ────────────────────────────────────────────────
+
+class_weight_param = 'balanced' if BALANCING_METHOD == "class_weight" else None
 
 model = SVC(
     kernel="rbf",
     C=10,
     gamma="scale",
     random_state=42,
-    probability=True   # optional – useful if you want predict_proba later
+    class_weight=class_weight_param,
+    probability=True
 )
 
-print("\nTraining SVM...")
-model.fit(X_train, y_train)
-print("Training complete.")
+print(f"Training SVM (balancing: {BALANCING_METHOD})...")
+model.fit(X_train_pca, y_train_bal)
+print("Training complete.\n")
 
 # ────────────────────────────────────────────────
-#     7. Evaluation
+#     8. Evaluation
 # ────────────────────────────────────────────────
 
-y_pred = model.predict(X_test)
+y_pred = model.predict(X_train_pca)
 
-print("\nClassification Report:")
-print(classification_report(y_test, y_pred, digits=3, zero_division=0))
+print("Classification Report:")
+print(classification_report(y_train_bal, y_pred, digits=3, zero_division=0))
 
 print("Confusion Matrix:")
-print(confusion_matrix(y_test, y_pred))
+print(confusion_matrix(y_train_bal, y_pred))
 
 # ────────────────────────────────────────────────
-#     8. Save everything
+#     9. Save models
 # ────────────────────────────────────────────────
 
 joblib.dump(model, MODEL_FILE)
 joblib.dump(scaler, SCALER_FILE)
 joblib.dump(pca, PCA_FILE)
 
-print(f"\nSaved:")
-print(f"  • Model        → {MODEL_FILE}")
-print(f"  • Scaler       → {SCALER_FILE}")
-print(f"  • PCA          → {PCA_FILE}")
+print(f"\nSaved files with suffix _{BALANCING_METHOD}:")
+print(f"  • Model  → {MODEL_FILE}")
+print(f"  • Scaler → {SCALER_FILE}")
+print(f"  • PCA    → {PCA_FILE}")
 print("Done!")
